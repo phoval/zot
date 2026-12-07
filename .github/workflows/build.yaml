@@ -1,152 +1,117 @@
+name: Publish Zot (Trivy Server) to GHCR
+
 on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Optional upstream project-zot/zot tag (defaults to latest stable vX.Y.Z)'
+        required: false
+        type: string
+      force:
+        description: 'Force rebuild even if tag already matches'
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  release:
-    types:
-      - published
-name: build
+      - build/trivy-server
 
-permissions: read-all
+permissions:
+  contents: read
+  packages: write
 
 jobs:
-  build-arch:
-    name: Build ZOT multiarch
-    permissions:
-      contents: write
-      packages: write
+  publish:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        os: [linux, darwin, freebsd, windows]
-        arch: [amd64, arm64]
     steps:
-      - name: Check out source code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Install go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          cache: false
-          check-latest: true
-          go-version-file: .go-version
-      - name: Restore go dependencies
-        id: cache-go-dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-mod-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-mod-
-      # Eight ~1.4 GB build caches exceed the repository quota. Keep only Linux targets.
-      - name: Restore go build output
-        if: matrix.os == 'linux'
-        id: cache-go-build
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/go-build
-          key: ${{ matrix.os }}-${{ matrix.arch }}-go-build-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ matrix.os }}-${{ matrix.arch }}-go-build-
-      - name: Install go dependencies
-        if: steps.cache-go-dependencies.outputs.cache-hit != 'true'
+
+      - name: Resolve upstream tag and patch commit
+        id: resolve
         run: |
-          cd $GITHUB_WORKSPACE
-          go mod download
-      - name: Install other dependencies
-        run: |
-          cd $GITHUB_WORKSPACE
-          # install-swag is required for binary-debug (swaggercheck).
-          make install-swag
-          sudo apt-get update
-          sudo apt-get install python3-jsonschema
-          # $(SKOPEO) is $(pwd)/hack/tools/bin/skopeo; pass workspace path so Make matches.
-          make "${GITHUB_WORKSPACE}/hack/tools/bin/skopeo"
-          sudo cp hack/tools/bin/skopeo /usr/bin/skopeo
-          skopeo -v
-          # Host tool (runner is linux/amd64); NOTATION_VERSION is pinned in the Makefile (1.3.2).
-          make "${GITHUB_WORKSPACE}/hack/tools/bin/notation"
-          sudo cp hack/tools/bin/notation /usr/bin/notation
-          notation version
-      - name: Run build
-        timeout-minutes: 10
-        run: |
-          echo "Building for $OS:$ARCH"
-          cd $GITHUB_WORKSPACE
-          make binary binary-minimal binary-debug cli bench exporter-minimal
+          set -euo pipefail
+          UPSTREAM_URL="https://github.com/project-zot/zot.git"
+          PATCH_BRANCH="feat/remote-trivy-server"
+
+          UPSTREAM_TAG="${{ inputs.upstream_tag }}"
+          if [ -z "$UPSTREAM_TAG" ]; then
+            UPSTREAM_TAG="$(git ls-remote --tags --refs "$UPSTREAM_URL" 'v*' \
+              | awk '{print $2}' \
+              | sed 's|refs/tags/||' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1)"
+          fi
+
+          git fetch --no-tags "$UPSTREAM_URL" "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          git fetch --no-tags origin "refs/heads/${PATCH_BRANCH}:refs/remotes/origin/${PATCH_BRANCH}"
+          PATCH_SHA="$(git rev-parse "origin/${PATCH_BRANCH}")"
+
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "patch_sha=${PATCH_SHA}" >> "$GITHUB_OUTPUT"
+          echo "revision=${UPSTREAM_TAG}-${PATCH_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream=${UPSTREAM_TAG}, patch=${PATCH_SHA}"
+
+      - name: Log in to GHCR
         env:
-          OS: ${{ matrix.os }}
-          ARCH: ${{ matrix.arch }}
-
-      # Only main pushes populate caches; PR-scoped copies compete with main for quota.
-      - name: Save go dependencies
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-go-dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ steps.cache-go-dependencies.outputs.cache-primary-key }}
-      - name: Save go build output
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'linux' && steps.cache-go-build.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: ${{ steps.cache-go-build.outputs.cache-primary-key }}
-
-      - name: Generate GraphQL Introspection JSON on Release
-        if: github.event_name == 'release' && github.event.action == 'published' && matrix.os == 'linux' && matrix.arch == 'amd64'
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          bin/zot-linux-amd64 serve examples/config-search.json &
-          sleep 10
-          curl -X POST -H "Content-Type: application/json" -d @.pkg/debug/githubWorkflows/introspection-query.json http://localhost:5000/v2/_zot/ext/search | jq > bin/zot-gql-introspection-result.json
-          pkill zot
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      - name: Generate zot config schema on Release
-        if: github.event_name == 'release' && github.event.action == 'published' && matrix.os == 'linux' && matrix.arch == 'amd64'
+      - name: Check if image is already up to date
+        id: check
         run: |
-          make USE_PREBUILT=1 verify-config-schema
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${{ steps.resolve.outputs.upstream_tag }}-trivy"
+          EXPECTED="${{ steps.resolve.outputs.revision }}"
 
-      - if: github.event_name == 'release' && github.event.action == 'published'
-        name: Publish artifacts on releases
-        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: bin/z*
-          tag: ${{ github.ref }}
-          overwrite: true
-          file_glob: true
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-  release-checksums:
-    name: Release Artifact Checksums
-    needs: build-arch
-    if: github.event_name == 'release' && github.event.action == 'published'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - name: Download Release Artifacts
-        uses: robinraju/release-downloader@28fc21f50d76778e7023361aa1f863e717d3d56f # v1
-        with:
-          tag: ${{ github.ref_name }}
-          fileName: "z*"
-      - name: Generate checksum
-        uses: jmgilman/actions-generate-checksum@3ea6dc9bf8eecf28e2ecc982fab683484a1a8561 # v1.0.1
-        with:
-          patterns: z*
-          method: sha256
-          output: checksums.sha256.txt
-      - name: Add wildcard character prefix to filenames in checksum file
-        run: sed -i 's! ! \*!g' checksums.sha256.txt
-      - name: Publish checksums on releases
-        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: checksums.sha256.txt
-          tag: ${{ github.ref }}
-          overwrite: true
+          if docker buildx imagetools inspect "$IMAGE" --format '{{json .}}' 2>/dev/null | grep -Fq "$EXPECTED"; then
+            echo "Image $IMAGE already matches $EXPECTED, skipping build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cherry-pick remote Trivy server commit onto upstream tag
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --detach "refs/tags/${{ steps.resolve.outputs.upstream_tag }}"
+          git cherry-pick "origin/feat/remote-trivy-server"
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.skip != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Zot image
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          UPSTREAM_TAG="${{ steps.resolve.outputs.upstream_tag }}"
+          REVISION="${{ steps.resolve.outputs.revision }}"
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --target nonroot \
+            --build-arg "COMMIT=${UPSTREAM_TAG}-trivy-${{ steps.resolve.outputs.patch_sha }}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${UPSTREAM_TAG}-trivy" \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            --annotation "manifest:org.opencontainers.image.revision=${REVISION}" \
+            --tag "${IMAGE}:${UPSTREAM_TAG}-trivy" \
+            --tag "${IMAGE}:trivy-latest" \
+            --push \
+            -f build/Dockerfile .
