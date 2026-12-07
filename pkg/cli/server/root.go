@@ -639,6 +639,13 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 		}
 
 		if extensionsConfig.Search != nil && extensionsConfig.Search.CVE != nil &&
+			extensionsConfig.Search.CVE.Trivy != nil {
+			if err := extensionsConfig.Search.CVE.Trivy.Server.Validate(); err != nil {
+				return errors.Join(zerr.ErrBadConfig, err)
+			}
+		}
+
+		if extensionsConfig.Search != nil && extensionsConfig.Search.CVE != nil &&
 			extensionsConfig.Search.CVE.Trivy != nil && extensionsConfig.Search.CVE.Trivy.IgnoreFile != "" {
 			ignoreFile := extensionsConfig.Search.CVE.Trivy.IgnoreFile
 
@@ -1092,7 +1099,8 @@ func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logge
 					config.Extensions.Search.CVE.Trivy = &extconf.TrivyConfig{}
 				}
 
-				if config.Extensions.Search.CVE.Trivy.DBRepository == "" {
+				if config.Extensions.Search.CVE.Trivy.DBRepository == "" &&
+					!config.Extensions.Search.CVE.Trivy.Server.Enabled() {
 					defaultDBDownloadURL := "ghcr.io/aquasecurity/trivy-db"
 					logger.Info().Str("url", defaultDBDownloadURL).Str("component", "config").
 						Msg("using default trivy-db download URL.")

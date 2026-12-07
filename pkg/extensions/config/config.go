@@ -74,6 +74,16 @@ type TrivyConfig struct {
 	ScanRemovedPkgs     bool   // default is false, same as Trivy's --removed-pkgs flag
 	IncludeDevDeps      bool   // default is false, same as Trivy's --include-dev-deps flag
 	SBOM                *SBOMConfig
+	Server              *TrivyServerConfig `json:"server,omitempty"`
+}
+
+// TrivyServerConfig enables Trivy client/server mode when URL is set.
+type TrivyServerConfig struct {
+	URL         string
+	Timeout     time.Duration // defaults to five minutes
+	TokenFile   string        // file containing the Trivy server token
+	TokenHeader string        // defaults to Trivy-Token
+	CAFile      string        // additional PEM-encoded trust roots for HTTPS
 }
 
 type SBOMConfig struct {

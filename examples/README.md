@@ -1841,6 +1841,39 @@ A minimal configuration only sets how often the DB is refreshed; zot applies def
 To set those options explicitly (for example to mirror standalone Trivy’s `--vuln-severity-source` behavior), use a `trivy` object under `cve`:
 
 - [config-cve-trivy.json](config-cve-trivy.json) — shows optional `dbRepository`, `javaDBRepository`, `vulnSeveritySources`, `detectionPriority`, `scanRemovedPkgs`, and `includeDevDeps`.
+- [config-cve-trivy-remote.json](config-cve-trivy-remote.json) — uses a Trivy server for vulnerability matching.
+
+Set `extensions.search.cve.trivy.server.url` to an HTTP or HTTPS Trivy server URL
+to enable client/server mode. Omit the server section to use the standalone
+scanner. `server.timeout` defaults to `5m` and bounds each detached scan,
+including time waiting for the Trivy scanner lock. Canceling a request stops
+that request from waiting and lets other callers sharing the scan receive its
+result. Connection, authentication and timeout failures surface as scan errors
+and can be retried. Registry push and pull are independent of the scanner.
+
+For authentication, mount the token as a secret file, then set
+`server.tokenFile` to its absolute path. Zot reads it for each scan and
+defaults to the `Trivy-Token` header. Set `server.tokenHeader` if the server
+uses a different header. Use HTTPS for authenticated connections that cross a
+trust boundary. With HTTPS, `server.caFile` adds PEM trust roots to the system
+certificate pool.
+
+Zot opens the local OCI image and analyzes layers and packages. Trivy sends
+artifact and layer metadata to the server's analysis cache, and the server
+matches vulnerabilities against its database. Zot applies the ignore file,
+generates SBOMs and publishes referrers locally. Keep a writable temporary
+directory and the Java database under `_trivy/java-db` in each storage root
+for JAR identification. Zot continues to refresh that Java database from
+`javaDBRepository`. The client does not download the vulnerability database
+in remote mode. Use a matching Trivy server version when practical, and test
+representative images before switching to a different server version.
+
+The CVE cache is invalidated on `updateInterval` in either mode, with a
+two-hour minimum. In remote mode the schedule is independent of the server
+database update schedule. Trivy's `/version` reports database timestamps
+when available, but a scan response has no database revision tied to its
+results. A server database refresh may therefore take until the next Zot
+invalidation to be reflected in cached results.
 - [config-sbom-trivy.json](config-sbom-trivy.json) — adds `sbom` to generate SBOMs during scanning.
 
 `ignoreFile` specifies the path to a [Trivy ignore file](https://trivy.dev/docs/latest/configuration/filtering/#trivyignore) and supports the same plain-text and YAML formats as Trivy's `--ignorefile` option. The file must exist and be readable when zot loads its configuration. Relative paths are resolved from zot's process working directory, not from the directory containing the zot configuration file, so use an absolute path in deployments, for example `"ignoreFile": "/etc/zot/.trivyignore"`. A sample [`.trivyignore`](.trivyignore) is included in this directory.

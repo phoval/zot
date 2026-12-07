@@ -25,12 +25,14 @@ import (
 	"github.com/aquasecurity/trivy/pkg/javadb"
 	trivylog "github.com/aquasecurity/trivy/pkg/log"
 	"github.com/aquasecurity/trivy/pkg/types"
+	xhttp "github.com/aquasecurity/trivy/pkg/x/http"
 	xos "github.com/aquasecurity/trivy/pkg/x/os"
 	xstrings "github.com/aquasecurity/trivy/pkg/x/strings"
 	"github.com/google/go-containerregistry/pkg/name"
 	regTypes "github.com/google/go-containerregistry/pkg/v1/types"
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 	_ "modernc.org/sqlite"
 
@@ -58,6 +60,9 @@ const (
 )
 
 var initTrivyLoggerOnce sync.Once //nolint: gochecknoglobals // trivylog.SetDefault modifies slog.Default()
+
+// Trivy shares its database, HTTP transport and temporary directories across runners.
+var trivyLock = semaphore.NewWeighted(1) //nolint:gochecknoglobals // guards process-wide Trivy state
 
 func initTrivyLogger(logger log.Logger) {
 	initTrivyLoggerOnce.Do(func() {
@@ -160,12 +165,13 @@ type Scanner struct {
 	cveController       cveTrivyController
 	storeController     storage.StoreController
 	log                 log.Logger
-	dbLock              *sync.Mutex
+	dbLock              *semaphore.Weighted
 	cache               *cvecache.CveCache
 	dbRepositoryRef     name.Reference
 	javaDBRepositoryRef name.Reference
 	vulnSeveritySources []dbTypes.SourceID
 	sbomOptions         sbomOptions
+	server              *extconf.TrivyServerConfig
 
 	// SingleFlightGroup is used to prevent multiple requests
 	// running a trivy scan for the same digest repeatedly.
@@ -212,18 +218,24 @@ func NewScanner(storeController storage.StoreController,
 	// https://github.com/aquasecurity/trivy/blob/v0.51.4/pkg/flag/db_flags.go#L152
 	var dbRepositoryRef name.Reference
 
-	dbRepositoryRef, err := name.ParseReference(dbRepository, name.WithDefaultTag(""))
-	if err != nil {
-		log.Fatal().Err(err).Str("dbRepository", dbRepository).Msg("invalid reference")
-	}
+	if !trivyCfg.Server.Enabled() {
+		var err error
 
-	// Add the schema version if the tag is not specified for backward compatibility.
-	if t, ok := dbRepositoryRef.(name.Tag); ok && t.TagStr() == "" {
-		dbRepositoryRef = t.Tag(strconv.Itoa(db.SchemaVersion))
+		dbRepositoryRef, err = name.ParseReference(dbRepository, name.WithDefaultTag(""))
+		if err != nil {
+			log.Fatal().Err(err).Str("dbRepository", dbRepository).Msg("invalid reference")
+		}
+
+		// Add the schema version if the tag is not specified for backward compatibility.
+		if t, ok := dbRepositoryRef.(name.Tag); ok && t.TagStr() == "" {
+			dbRepositoryRef = t.Tag(strconv.Itoa(db.SchemaVersion))
+		}
 	}
 
 	var javaDBRepositoryRef name.Reference
 	if javaDBRepository != "" {
+		var err error
+
 		javaDBRepositoryRef, err = name.ParseReference(javaDBRepository, name.WithDefaultTag(""))
 		if err != nil {
 			log.Fatal().Err(err).Str("javaDBRepository", javaDBRepository).Msg("invalid reference")
@@ -275,12 +287,13 @@ func NewScanner(storeController storage.StoreController,
 		metaDB:                metaDB,
 		cveController:         cveController,
 		storeController:       storeController,
-		dbLock:                &sync.Mutex{},
+		dbLock:                trivyLock,
 		cache:                 cvecache.NewCveCache(cacheSize, log),
 		dbRepositoryRef:       dbRepositoryRef,
 		javaDBRepositoryRef:   javaDBRepositoryRef,
 		vulnSeveritySources:   sevSources,
 		sbomOptions:           sbomOpts,
+		server:                trivyCfg.Server,
 		scanSingleFlightGroup: &singleflight.Group{},
 	}
 }
@@ -374,8 +387,11 @@ func (scanner Scanner) withTempDir(wrappedFunc func() error) error {
 }
 
 func (scanner Scanner) runTrivy(ctx context.Context, opts flag.Options) (types.Report, *generatedSBOM, error) {
-	err := scanner.checkDBPresence()
-	if err != nil {
+	if scanner.server.Enabled() {
+		if err := scanner.configureRemote(&opts); err != nil {
+			return types.Report{}, nil, err
+		}
+	} else if err := scanner.checkDBPresence(); err != nil {
 		return types.Report{}, nil, err
 	}
 
@@ -383,12 +399,17 @@ func (scanner Scanner) runTrivy(ctx context.Context, opts flag.Options) (types.R
 
 	var sbom *generatedSBOM
 
-	err = scanner.withTempDir(func() error {
+	err := scanner.withTempDir(func() error {
 		runner, err := newArtifactRunner(ctx, opts, artifact.TargetContainerImage)
 		if err != nil {
 			return err
 		}
 		defer runner.Close(ctx)
+
+		if len(opts.CustomHeaders) > 0 {
+			xhttp.SetDefaultTransport(remoteTransport(opts))
+			defer xhttp.SetDefaultTransport(xhttp.NewTransport(xhttp.Options{}))
+		}
 
 		report, err = runner.ScanImage(ctx, opts)
 		if err != nil {
@@ -817,17 +838,38 @@ func (scanner Scanner) scanManifestUncached(ctx context.Context, repo, digest st
 	cveidMap := map[string]zcommon.CVE{}
 	image := repo + "@" + digest
 
-	// Use separate context without cancellation for scanning
-	scanCtx := context.WithoutCancel(ctx)
-	scanner.dbLock.Lock()
+	// A shared scan outlives an individual waiter. Remote scans have their own deadline.
+	scanCtx, cancel := scanner.sharedScanContext(ctx)
+	defer cancel()
+
+	if err := scanner.dbLock.Acquire(scanCtx, 1); err != nil {
+		return cacheableScanResult{}, fmt.Errorf("waiting to scan with Trivy: %w", err)
+	}
+
+	remote := scanner.server.Enabled()
+	if remote {
+		// Serialize publishing the cache result with periodic invalidation.
+		defer scanner.dbLock.Release(1)
+	}
+
 	opts := scanner.getTrivyOptions(image)
 	report, sbom, err := scanner.runTrivy(scanCtx, opts)
-	scanner.dbLock.Unlock()
+	if !remote {
+		scanner.dbLock.Release(1)
+	}
 	if sbom != nil && sbom.filePath != "" {
 		defer os.Remove(sbom.filePath)
 	}
 
-	if err != nil {
+	if remote {
+		if scanCtx.Err() != nil {
+			return cacheableScanResult{}, fmt.Errorf("remote Trivy scan: %w", scanCtx.Err())
+		}
+
+		if err != nil {
+			return cacheableScanResult{}, fmt.Errorf("remote Trivy scan: %w", err)
+		}
+	} else if err != nil {
 		return cacheableScanResult{}, err
 	}
 
@@ -1114,7 +1156,10 @@ func (scanner Scanner) scanIndex(ctx context.Context, repo, digest string) (map[
 	// own wait is abandoned, and that error would otherwise surface as *this shared flight's*
 	// result for every waiter, not just the one whose ctx was canceled.
 	resultChan := scanner.scanSingleFlightGroup.DoChan(repo+"@"+digest, func() (any, error) {
-		cveIDMap, wasCached, err := scanner.scanIndexSeen(context.WithoutCancel(ctx), repo, digest, map[string]struct{}{})
+		scanCtx, cancel := scanner.sharedScanContext(ctx)
+		defer cancel()
+
+		cveIDMap, wasCached, err := scanner.scanIndexSeen(scanCtx, repo, digest, map[string]struct{}{})
 		if err != nil {
 			return cacheableScanResult{}, err
 		}
@@ -1240,8 +1285,21 @@ func (scanner Scanner) UpdateDB(ctx context.Context) error {
 	// We need a lock as using multiple substores each with its own DB
 	// can result in a DATARACE because some varibles in trivy-db are global
 	// https://github.com/project-zot/trivy-db/blob/main/pkg/db/db.go#L23
-	scanner.dbLock.Lock()
-	defer scanner.dbLock.Unlock()
+	lockCtx := context.Background()
+	if scanner.server.Enabled() {
+		lockCtx = ctx
+	}
+
+	if err := scanner.dbLock.Acquire(lockCtx, 1); err != nil {
+		return err
+	}
+	defer scanner.dbLock.Release(1)
+
+	if scanner.server.Enabled() {
+		scanner.cache.Purge()
+
+		return scanner.remoteJavaUpdate(ctx)
+	}
 
 	if scanner.storeController.DefaultStore != nil {
 		dbDir := path.Join(scanner.storeController.DefaultStore.RootDir(), "_trivy")
@@ -1284,13 +1342,15 @@ func (scanner Scanner) updateDBInternal(ctx context.Context, dbDir string) error
 	dbRefs := []name.Reference{scanner.dbRepositoryRef}
 	javaDBRefs := []name.Reference{scanner.javaDBRepositoryRef}
 
-	err := operation.DownloadDB(ctx, "dev", dbDir, dbRefs, false, false, registryOpts)
-	if err != nil {
-		scanner.log.Error().Err(err).Str("dbDir", dbDir).
-			Str("dbRepository", scanner.dbRepositoryRef.String()).
-			Msg("failed to download trivy-db to destination dir")
+	if !scanner.server.Enabled() {
+		err := operation.DownloadDB(ctx, "dev", dbDir, dbRefs, false, false, registryOpts)
+		if err != nil {
+			scanner.log.Error().Err(err).Str("dbDir", dbDir).
+				Str("dbRepository", scanner.dbRepositoryRef.String()).
+				Msg("failed to download trivy-db to destination dir")
 
-		return err
+			return err
+		}
 	}
 
 	if scanner.javaDBRepositoryRef != nil {
